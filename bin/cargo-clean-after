@@ -1,0 +1,19 @@
+#!/bin/sh
+set -u
+
+if [ "$#" -eq 0 ]; then
+  echo "usage: bin/cargo-clean-after <cargo args...>" >&2
+  exit 64
+fi
+
+cargo_status=0
+cargo "$@" || cargo_status=$?
+
+clean_status=0
+cargo clean || clean_status=$?
+
+if [ "$cargo_status" -ne 0 ]; then
+  exit "$cargo_status"
+fi
+
+exit "$clean_status"

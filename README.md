@@ -90,6 +90,15 @@ cargo test
 cargo build
 ```
 
+To run a Cargo command and remove `target/` afterward:
+
+```sh
+bin/cargo-clean-after test
+bin/cargo-clean-after build
+```
+
+Use plain `cargo` commands while iterating if you want faster incremental rebuilds.
+
 ## Requirements
 
 - macOS
