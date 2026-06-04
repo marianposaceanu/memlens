@@ -43,6 +43,7 @@ impl AppSection {
 
 const SWAP_SCAN_INTERVAL: Duration = Duration::from_secs(10);
 const SWAP_SCAN_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const SNAPSHOT_REFRESH_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 pub struct Config {
     pub interval: Duration,
@@ -99,6 +100,8 @@ pub struct App {
     last_swap_refresh: Option<Instant>,
     swap_scan_started_at: Option<Instant>,
     swap_scan_receiver: Option<Receiver<SwapSnapshot>>,
+    snapshot_refresh_started_at: Option<Instant>,
+    snapshot_refresh_receiver: Option<Receiver<Snapshot>>,
 }
 
 impl App {
@@ -125,6 +128,8 @@ impl App {
             last_swap_refresh: None,
             swap_scan_started_at: None,
             swap_scan_receiver: None,
+            snapshot_refresh_started_at: None,
+            snapshot_refresh_receiver: None,
         };
 
         app.rebuild_process_rows();
@@ -177,9 +182,10 @@ impl App {
                     }
                 }
             } else if self.last_refresh.elapsed() >= self.interval {
-                self.refresh();
+                self.start_snapshot_refresh();
             }
 
+            self.receive_snapshot_refresh_result();
             self.receive_swap_scan_result();
             terminal.draw(|frame| ui::render(frame, &self))?;
         }
@@ -217,6 +223,10 @@ impl App {
 
     pub fn is_swap_scanning(&self) -> bool {
         self.swap_scan_started_at.is_some()
+    }
+
+    pub fn is_snapshot_refreshing(&self) -> bool {
+        self.snapshot_refresh_started_at.is_some()
     }
 
     pub fn swap_status(&self) -> String {
@@ -272,9 +282,43 @@ impl App {
         }
     }
 
-    fn refresh(&mut self) {
+    fn start_snapshot_refresh(&mut self) {
+        if self.snapshot_refresh_receiver.is_some() {
+            return;
+        }
+
         self.refresh_tick = self.refresh_tick.saturating_add(1);
-        let next_snapshot = Snapshot::collect_with_tick(self.refresh_tick);
+        let refresh_tick = self.refresh_tick;
+        let (sender, receiver) = mpsc::channel();
+        self.last_refresh = Instant::now();
+        self.snapshot_refresh_started_at = Some(self.last_refresh);
+        self.snapshot_refresh_receiver = Some(receiver);
+
+        thread::spawn(move || {
+            let _ = sender.send(Snapshot::collect_with_tick(refresh_tick));
+        });
+    }
+
+    fn receive_snapshot_refresh_result(&mut self) {
+        let Some(receiver) = self.snapshot_refresh_receiver.take() else {
+            return;
+        };
+
+        match receiver.try_recv() {
+            Ok(snapshot) => {
+                self.apply_snapshot(snapshot);
+                self.snapshot_refresh_started_at = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                self.snapshot_refresh_receiver = Some(receiver);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.snapshot_refresh_started_at = None;
+            }
+        }
+    }
+
+    fn apply_snapshot(&mut self, next_snapshot: Snapshot) {
         let mut next_expanded = HashSet::new();
 
         for group in &next_snapshot.process_groups {
@@ -286,7 +330,6 @@ impl App {
 
         self.snapshot = next_snapshot;
         self.expanded_groups = next_expanded;
-        self.last_refresh = Instant::now();
         self.metrics_history.push(self.snapshot.metrics);
         if self.metrics_history.len() > 120 {
             self.metrics_history.remove(0);
@@ -354,11 +397,17 @@ impl App {
 
     fn next_timeout(&self) -> Duration {
         let refresh_timeout = self.interval.saturating_sub(self.last_refresh.elapsed());
-        if self.swap_scan_started_at.is_some() {
-            refresh_timeout.min(SWAP_SCAN_POLL_INTERVAL)
-        } else {
-            refresh_timeout
+        let mut timeout = refresh_timeout;
+
+        if self.snapshot_refresh_started_at.is_some() {
+            timeout = timeout.min(SNAPSHOT_REFRESH_POLL_INTERVAL);
         }
+
+        if self.swap_scan_started_at.is_some() {
+            timeout = timeout.min(SWAP_SCAN_POLL_INTERVAL);
+        }
+
+        timeout
     }
 
     fn move_selected_process_row(&mut self, delta: isize) {
@@ -441,9 +490,13 @@ impl App {
 
     fn purge_memory(&mut self) {
         self.purge_status = "Running purge...".to_string();
+        self.snapshot_refresh_receiver = None;
+        self.snapshot_refresh_started_at = None;
         let before = self.snapshot.metrics.reclaimable_kb;
         let succeeded = Snapshot::purge_memory();
-        self.refresh();
+        self.refresh_tick = self.refresh_tick.saturating_add(1);
+        self.apply_snapshot(Snapshot::collect_with_tick(self.refresh_tick));
+        self.last_refresh = Instant::now();
         let after = self.snapshot.metrics.reclaimable_kb;
         let delta = before.abs_diff(after);
         self.purge_status = if succeeded {
@@ -574,6 +627,8 @@ mod tests {
             last_swap_refresh: None,
             swap_scan_started_at: None,
             swap_scan_receiver: None,
+            snapshot_refresh_started_at: None,
+            snapshot_refresh_receiver: None,
         }
     }
 
@@ -663,5 +718,31 @@ mod tests {
         app.swap_scan_started_at = Some(Instant::now());
 
         assert!(app.next_timeout() <= SWAP_SCAN_POLL_INTERVAL);
+    }
+
+    #[test]
+    fn snapshot_refresh_shortens_poll_timeout() {
+        let mut app = app_with_rows(1);
+        app.snapshot_refresh_started_at = Some(Instant::now());
+
+        assert!(app.next_timeout() <= SNAPSHOT_REFRESH_POLL_INTERVAL);
+    }
+
+    #[test]
+    fn received_snapshot_replaces_old_rows() {
+        let mut app = app_with_rows(1);
+        let mut next_snapshot = app.snapshot.clone();
+        next_snapshot.process_groups[0].process.name = "Updated".to_string();
+        next_snapshot.updated_at = "12:00:01".to_string();
+        let (sender, receiver) = mpsc::channel();
+        sender.send(next_snapshot).unwrap();
+        app.snapshot_refresh_receiver = Some(receiver);
+        app.snapshot_refresh_started_at = Some(Instant::now());
+
+        app.receive_snapshot_refresh_result();
+
+        assert_eq!(app.snapshot.updated_at, "12:00:01");
+        assert_eq!(app.process_rows[0].name, "Updated");
+        assert!(!app.is_snapshot_refreshing());
     }
 }

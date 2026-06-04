@@ -376,7 +376,7 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
         AppSection::Details => "details",
     };
 
-    let status = match app.active_section() {
+    let mut status = match app.active_section() {
         AppSection::Processes => format!(
             "q quit | tab tabs | j/k move | enter details | space expand | {} | {}",
             app.interval_label(),
@@ -398,6 +398,10 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
             app.snapshot().updated_at,
         ),
     };
+
+    if app.is_snapshot_refreshing() {
+        status.push_str(" | refreshing");
+    }
 
     let fitted = fit_line(&status, area.width as usize);
     let padded = format!("{fitted:<width$}", width = area.width as usize);
