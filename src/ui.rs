@@ -9,6 +9,9 @@ use ratatui::{
     widgets::{Block, BorderType, Paragraph, Sparkline},
 };
 
+const GENERAL_INFO_SUMMARY_ROWS: usize = 7;
+const GENERAL_INFO_MIN_RECOMMENDATION_ROWS: usize = 4;
+
 pub fn render(frame: &mut Frame, app: &App) {
     let area = frame.area();
     let chunks = Layout::vertical([
@@ -75,8 +78,6 @@ fn render_main(frame: &mut Frame, area: Rect, app: &App) {
 
     let columns =
         Layout::horizontal([Constraint::Percentage(42), Constraint::Percentage(58)]).split(inner);
-    let left_rows =
-        Layout::vertical([Constraint::Length(11), Constraint::Min(4)]).split(columns[0]);
     let graph_rows = Layout::vertical([
         Constraint::Length(3),
         Constraint::Length(3),
@@ -86,17 +87,7 @@ fn render_main(frame: &mut Frame, area: Rect, app: &App) {
     ])
     .split(columns[1]);
 
-    frame.render_widget(
-        Paragraph::new(render_memory_summary(&app.snapshot().memory_rows)),
-        left_rows[0],
-    );
-    frame.render_widget(
-        Paragraph::new(render_recommendations(
-            app.snapshot().recommendation_rows.as_slice(),
-            left_rows[1].width as usize,
-        )),
-        left_rows[1],
-    );
+    render_general_info(frame, columns[0], app, Color::Cyan);
 
     render_graph(
         frame,
@@ -137,30 +128,22 @@ fn render_main(frame: &mut Frame, area: Rect, app: &App) {
 
 fn render_main_compact(frame: &mut Frame, area: Rect, app: &App) {
     let rows = Layout::vertical([
-        Constraint::Length(7),
-        Constraint::Length(4),
-        Constraint::Length(4),
-        Constraint::Length(4),
-        Constraint::Min(4),
+        Constraint::Length(14),
+        Constraint::Length(3),
+        Constraint::Min(3),
     ])
     .split(area);
 
-    frame.render_widget(
-        Paragraph::new(render_memory_summary(&app.snapshot().memory_rows)),
-        rows[0],
-    );
-    frame.render_widget(
-        Paragraph::new(render_recommendations(
-            app.snapshot().recommendation_rows.as_slice(),
-            rows[1].width as usize,
-        )),
-        rows[1],
-    );
+    render_general_info(frame, rows[0], app, Color::Cyan);
 
-    let top_graphs =
+    let top_graphs = Layout::horizontal([
+        Constraint::Percentage(34),
+        Constraint::Percentage(33),
+        Constraint::Percentage(33),
+    ])
+    .split(rows[1]);
+    let bottom_graphs =
         Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).split(rows[2]);
-    let middle_graphs =
-        Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).split(rows[3]);
 
     render_graph(
         frame,
@@ -178,21 +161,21 @@ fn render_main_compact(frame: &mut Frame, area: Rect, app: &App) {
     );
     render_graph(
         frame,
-        middle_graphs[0],
+        top_graphs[2],
         "Compressed %",
         metric_series(app, |metrics| metrics.compressed_percent()),
         Color::LightMagenta,
     );
     render_graph(
         frame,
-        middle_graphs[1],
+        bottom_graphs[0],
         "Wired %",
         metric_series(app, |metrics| metrics.wired_percent()),
         Color::LightBlue,
     );
     render_graph(
         frame,
-        rows[4],
+        bottom_graphs[1],
         "Purgeable %",
         metric_series(app, |metrics| metrics.purgeable_percent()),
         Color::Cyan,
@@ -413,10 +396,11 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_graph(frame: &mut Frame, area: Rect, title: &str, data: Vec<Option<u64>>, color: Color) {
+    let title = graph_title(title, &data);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(color))
-        .title(title.to_string());
+        .title(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     frame.render_widget(
@@ -427,6 +411,62 @@ fn render_graph(frame: &mut Frame, area: Rect, title: &str, data: Vec<Option<u64
             .absent_value_style(Style::default().fg(Color::DarkGray)),
         inner,
     );
+}
+
+fn render_general_info(frame: &mut Frame, area: Rect, app: &App, color: Color) {
+    let block = section_block(" General info ", color);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let lines = render_general_info_lines(
+        &app.snapshot().memory_rows,
+        app.snapshot().recommendation_rows.as_slice(),
+        inner.width as usize,
+        inner.height as usize,
+    );
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_general_info_lines(
+    memory_rows: &[(String, String)],
+    recommendation_rows: &[String],
+    width: usize,
+    height: usize,
+) -> Vec<Line<'static>> {
+    if height == 0 {
+        return Vec::new();
+    }
+
+    let recommendation_height = GENERAL_INFO_MIN_RECOMMENDATION_ROWS.min(height);
+    let summary_height = GENERAL_INFO_SUMMARY_ROWS
+        .min(memory_rows.len())
+        .min(height.saturating_sub(recommendation_height));
+
+    let mut lines = render_memory_summary(memory_rows)
+        .into_iter()
+        .take(summary_height)
+        .collect::<Vec<_>>();
+
+    let remaining_height = height.saturating_sub(lines.len());
+    if remaining_height > 0 {
+        lines.extend(
+            render_recommendations(recommendation_rows, width)
+                .into_iter()
+                .take(remaining_height),
+        );
+    }
+
+    lines
+}
+
+fn graph_title(title: &str, data: &[Option<u64>]) -> String {
+    let value = data
+        .iter()
+        .rev()
+        .find_map(|value| *value)
+        .map(|value| format!("{value}%"))
+        .unwrap_or_else(|| "-".to_string());
+    format!("{title}: {value}")
 }
 
 fn render_memory_summary(rows: &[(String, String)]) -> Vec<Line<'static>> {
@@ -680,4 +720,43 @@ fn fit_line(text: &str, width: usize) -> String {
     let mut clipped = text.chars().take(width - 3).collect::<String>();
     clipped.push_str("...");
     clipped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graph_title_includes_latest_number() {
+        assert_eq!(
+            graph_title("Used %", &[Some(10), None, Some(42)]),
+            "Used %: 42%"
+        );
+    }
+
+    #[test]
+    fn graph_title_reports_missing_number() {
+        assert_eq!(graph_title("Purgeable %", &[None, None]), "Purgeable %: -");
+    }
+
+    #[test]
+    fn general_info_reserves_space_for_recommendations() {
+        let memory_rows = (0..10)
+            .map(|index| (format!("Metric {index}"), format!("{index}%")))
+            .collect::<Vec<_>>();
+        let recommendation_rows = vec![
+            "First recommendation".to_string(),
+            "Second recommendation".to_string(),
+        ];
+
+        let lines = render_general_info_lines(&memory_rows, &recommendation_rows, 80, 9);
+
+        assert!(lines.len() <= 9);
+        assert!(lines
+            .iter()
+            .any(|line| line.to_string().contains("Recommendations")));
+        assert!(lines
+            .iter()
+            .any(|line| line.to_string().contains("First recommendation")));
+    }
 }
