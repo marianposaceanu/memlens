@@ -1,0 +1,11 @@
+[package]
+name = "memory_report"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+crossterm = "0.29.0"
+ratatui = "0.30.0"
+sysinfo = "0.39.3"
