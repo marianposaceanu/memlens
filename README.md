@@ -54,7 +54,18 @@ The `Purge` tab runs the macOS `purge` command when you press `p`.
 
 The graph continues refreshing so you can see whether reclaimable, purgeable, used, or pressure-free values actually changed. The command may fail if `purge` is unavailable or blocked by the current environment.
 
-## Install and run
+## Install with Homebrew
+
+Homebrew builds Memlens from source on macOS.
+
+```sh
+brew install marianposaceanu/tap/memlens
+memlens
+```
+
+Press `q` to quit. Use `memlens --interval 2` for a two-second refresh interval.
+
+## Build with Cargo
 
 From the repository root on macOS, install the command with Cargo.
 
