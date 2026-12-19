@@ -45,48 +45,36 @@ const SWAP_SCAN_INTERVAL: Duration = Duration::from_secs(10);
 const SWAP_SCAN_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const SNAPSHOT_REFRESH_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-pub struct Config {
-    pub interval: Duration,
+struct Job<T> {
+    started_at: Instant,
+    receiver: Receiver<T>,
 }
 
-impl Config {
-    pub fn from_args(args: impl Iterator<Item = String>) -> Result<Self> {
-        let mut interval = Duration::from_secs(1);
-        let mut pending_interval = false;
-
-        for arg in args.skip(1) {
-            if pending_interval {
-                interval = parse_interval(&arg)?;
-                pending_interval = false;
-                continue;
-            }
-
-            match arg.as_str() {
-                "-h" | "--help" => {
-                    print_help();
-                    std::process::exit(0);
-                }
-                "-i" | "--interval" => pending_interval = true,
-                value if value.starts_with("--interval=") => {
-                    let value = value.trim_start_matches("--interval=");
-                    interval = parse_interval(value)?;
-                }
-                _ => {}
-            }
+impl<T: Send + 'static> Job<T> {
+    fn spawn(work: impl FnOnce() -> T + Send + 'static) -> Self {
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = sender.send(work());
+        });
+        Self {
+            started_at: Instant::now(),
+            receiver,
         }
+    }
 
-        if pending_interval {
-            anyhow::bail!("--interval requires a value");
+    fn poll(job: &mut Option<Self>) -> Option<T> {
+        let result = job.as_ref()?.receiver.try_recv();
+        if matches!(result, Err(mpsc::TryRecvError::Empty)) {
+            return None;
         }
-
-        Ok(Self { interval })
+        *job = None;
+        result.ok()
     }
 }
 
 pub struct App {
     interval: Duration,
     snapshot: Snapshot,
-    refresh_tick: u64,
     process_rows: Vec<ProcessTreeRow>,
     last_refresh: Instant,
     metrics_history: Vec<MemoryMetrics>,
@@ -98,22 +86,18 @@ pub struct App {
     purge_status: String,
     swap_snapshot: SwapSnapshot,
     last_swap_refresh: Option<Instant>,
-    swap_scan_started_at: Option<Instant>,
-    swap_scan_receiver: Option<Receiver<SwapSnapshot>>,
-    snapshot_refresh_started_at: Option<Instant>,
-    snapshot_refresh_receiver: Option<Receiver<Snapshot>>,
+    swap_scan: Option<Job<SwapSnapshot>>,
+    snapshot_refresh: Option<Job<Snapshot>>,
 }
 
 impl App {
     pub fn new(interval: Duration) -> Self {
-        let refresh_tick = 1;
-        let snapshot = Snapshot::collect_with_tick(refresh_tick);
+        let snapshot = Snapshot::collect();
         let metrics_history = vec![snapshot.metrics];
         let expanded_groups = HashSet::new();
 
         let mut app = Self {
             interval,
-            refresh_tick,
             snapshot,
             process_rows: Vec::new(),
             last_refresh: Instant::now(),
@@ -126,10 +110,8 @@ impl App {
             purge_status: "Press p to run purge".to_string(),
             swap_snapshot: SwapSnapshot::default(),
             last_swap_refresh: None,
-            swap_scan_started_at: None,
-            swap_scan_receiver: None,
-            snapshot_refresh_started_at: None,
-            snapshot_refresh_receiver: None,
+            swap_scan: None,
+            snapshot_refresh: None,
         };
 
         app.rebuild_process_rows();
@@ -143,45 +125,13 @@ impl App {
             let timeout = self.next_timeout();
             if poll(timeout)? {
                 if let Event::Key(key) = read()? {
-                    match key.code {
-                        KeyCode::Char('q') => break,
-                        KeyCode::Tab => self.activate_section(self.active_section.next()),
-                        KeyCode::Right => self.activate_section(self.active_section.next()),
-                        KeyCode::Left => self.activate_section(self.active_section.previous()),
-                        KeyCode::Char('j') | KeyCode::Down => {
-                            if matches!(self.active_section, AppSection::Processes) {
-                                self.move_selected_process_row(1);
-                            }
-                        }
-                        KeyCode::Char('k') | KeyCode::Up => {
-                            if matches!(self.active_section, AppSection::Processes) {
-                                self.move_selected_process_row(-1);
-                            }
-                        }
-                        KeyCode::Enter => match self.active_section {
-                            AppSection::Processes => self.open_selected_process_details(),
-                            AppSection::Details => self.active_section = AppSection::Processes,
-                            _ => {}
-                        },
-                        KeyCode::Char(' ') => {
-                            if matches!(self.active_section, AppSection::Processes) {
-                                self.toggle_selected_group();
-                            }
-                        }
-                        KeyCode::Char('p') => {
-                            if matches!(self.active_section, AppSection::Purge) {
-                                self.purge_memory();
-                            }
-                        }
-                        KeyCode::Char('s') => {
-                            if matches!(self.active_section, AppSection::Swap) {
-                                self.start_swap_scan();
-                            }
-                        }
-                        _ => {}
+                    if key.code == KeyCode::Char('q') {
+                        break;
                     }
+                    self.handle_key(key.code);
                 }
-            } else if self.last_refresh.elapsed() >= self.interval {
+            }
+            if self.last_refresh.elapsed() >= self.interval {
                 self.start_snapshot_refresh();
             }
 
@@ -191,6 +141,24 @@ impl App {
         }
 
         Ok(())
+    }
+
+    fn handle_key(&mut self, key: KeyCode) {
+        use AppSection::{Details, Processes, Purge, Swap};
+        use KeyCode::{Char, Down, Enter, Left, Right, Tab, Up};
+
+        match (self.active_section, key) {
+            (_, Tab | Right) => self.activate_section(self.active_section.next()),
+            (_, Left) => self.activate_section(self.active_section.previous()),
+            (Processes, Char('j') | Down) => self.move_selected_process_row(1),
+            (Processes, Char('k') | Up) => self.move_selected_process_row(-1),
+            (Processes, Enter) => self.open_selected_process_details(),
+            (Details, Enter) => self.activate_section(Processes),
+            (Processes, Char(' ')) => self.toggle_selected_group(),
+            (Purge, Char('p')) => self.purge_memory(),
+            (Swap, Char('s')) => self.start_swap_scan(),
+            _ => {}
+        }
     }
 
     pub fn interval_label(&self) -> String {
@@ -222,15 +190,16 @@ impl App {
     }
 
     pub fn is_swap_scanning(&self) -> bool {
-        self.swap_scan_started_at.is_some()
+        self.swap_scan.is_some()
     }
 
     pub fn is_snapshot_refreshing(&self) -> bool {
-        self.snapshot_refresh_started_at.is_some()
+        self.snapshot_refresh.is_some()
     }
 
     pub fn swap_status(&self) -> String {
-        if let Some(started_at) = self.swap_scan_started_at {
+        if let Some(scan) = &self.swap_scan {
+            let started_at = scan.started_at;
             let elapsed = started_at.elapsed().as_secs();
             let spinner = swap_scan_spinner(started_at);
             return format!("Scanning swap usage {spinner} {elapsed}s; running footprint");
@@ -283,53 +252,24 @@ impl App {
     }
 
     fn start_snapshot_refresh(&mut self) {
-        if self.snapshot_refresh_receiver.is_some() {
+        if self.snapshot_refresh.is_some() {
             return;
         }
 
-        self.refresh_tick = self.refresh_tick.saturating_add(1);
-        let refresh_tick = self.refresh_tick;
-        let (sender, receiver) = mpsc::channel();
         self.last_refresh = Instant::now();
-        self.snapshot_refresh_started_at = Some(self.last_refresh);
-        self.snapshot_refresh_receiver = Some(receiver);
-
-        thread::spawn(move || {
-            let _ = sender.send(Snapshot::collect_with_tick(refresh_tick));
-        });
+        self.snapshot_refresh = Some(Job::spawn(Snapshot::collect));
     }
 
     fn receive_snapshot_refresh_result(&mut self) {
-        let Some(receiver) = self.snapshot_refresh_receiver.take() else {
-            return;
-        };
-
-        match receiver.try_recv() {
-            Ok(snapshot) => {
-                self.apply_snapshot(snapshot);
-                self.snapshot_refresh_started_at = None;
-            }
-            Err(mpsc::TryRecvError::Empty) => {
-                self.snapshot_refresh_receiver = Some(receiver);
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.snapshot_refresh_started_at = None;
-            }
+        if let Some(snapshot) = Job::poll(&mut self.snapshot_refresh) {
+            self.apply_snapshot(snapshot);
         }
     }
 
     fn apply_snapshot(&mut self, next_snapshot: Snapshot) {
-        let mut next_expanded = HashSet::new();
-
-        for group in &next_snapshot.process_groups {
-            let pid = group.process.pid;
-            if self.expanded_groups.contains(&pid) {
-                next_expanded.insert(pid);
-            }
-        }
-
+        self.expanded_groups
+            .retain(|pid| next_snapshot.process_by_pid(*pid).is_some());
         self.snapshot = next_snapshot;
-        self.expanded_groups = next_expanded;
         self.metrics_history.push(self.snapshot.metrics);
         if self.metrics_history.len() > 120 {
             self.metrics_history.remove(0);
@@ -361,37 +301,18 @@ impl App {
     }
 
     fn start_swap_scan(&mut self) {
-        if self.swap_scan_receiver.is_some() {
+        if self.swap_scan.is_some() {
             return;
         }
 
         let snapshot = self.snapshot.clone();
-        let (sender, receiver) = mpsc::channel();
-        self.swap_scan_started_at = Some(Instant::now());
-        self.swap_scan_receiver = Some(receiver);
-
-        thread::spawn(move || {
-            let _ = sender.send(snapshot.collect_swap_snapshot());
-        });
+        self.swap_scan = Some(Job::spawn(move || snapshot.collect_swap_snapshot()));
     }
 
     fn receive_swap_scan_result(&mut self) {
-        let Some(receiver) = self.swap_scan_receiver.take() else {
-            return;
-        };
-
-        match receiver.try_recv() {
-            Ok(snapshot) => {
-                self.swap_snapshot = snapshot;
-                self.last_swap_refresh = Some(Instant::now());
-                self.swap_scan_started_at = None;
-            }
-            Err(mpsc::TryRecvError::Empty) => {
-                self.swap_scan_receiver = Some(receiver);
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.swap_scan_started_at = None;
-            }
+        if let Some(snapshot) = Job::poll(&mut self.swap_scan) {
+            self.swap_snapshot = snapshot;
+            self.last_swap_refresh = Some(Instant::now());
         }
     }
 
@@ -399,11 +320,11 @@ impl App {
         let refresh_timeout = self.interval.saturating_sub(self.last_refresh.elapsed());
         let mut timeout = refresh_timeout;
 
-        if self.snapshot_refresh_started_at.is_some() {
-            timeout = timeout.min(SNAPSHOT_REFRESH_POLL_INTERVAL);
+        if self.snapshot_refresh.is_some() {
+            timeout = SNAPSHOT_REFRESH_POLL_INTERVAL;
         }
 
-        if self.swap_scan_started_at.is_some() {
+        if self.swap_scan.is_some() {
             timeout = timeout.min(SWAP_SCAN_POLL_INTERVAL);
         }
 
@@ -490,12 +411,10 @@ impl App {
 
     fn purge_memory(&mut self) {
         self.purge_status = "Running purge...".to_string();
-        self.snapshot_refresh_receiver = None;
-        self.snapshot_refresh_started_at = None;
+        self.snapshot_refresh = None;
         let before = self.snapshot.metrics.reclaimable_kb;
         let succeeded = Snapshot::purge_memory();
-        self.refresh_tick = self.refresh_tick.saturating_add(1);
-        self.apply_snapshot(Snapshot::collect_with_tick(self.refresh_tick));
+        self.apply_snapshot(Snapshot::collect());
         self.last_refresh = Instant::now();
         let after = self.snapshot.metrics.reclaimable_kb;
         let delta = before.abs_diff(after);
@@ -505,20 +424,6 @@ impl App {
             "purge command failed or is unavailable".to_string()
         };
     }
-}
-
-fn parse_interval(value: &str) -> Result<Duration> {
-    let parsed: f64 = value.parse()?;
-    if parsed < 0.1 {
-        anyhow::bail!("interval must be at least 0.1s");
-    }
-    Ok(Duration::from_secs_f64(parsed))
-}
-
-fn print_help() {
-    println!("Usage: memory_report [--interval SECONDS]");
-    println!("  -i, --interval SECONDS  Refresh interval, minimum 0.1s");
-    println!("  -h, --help              Show this help");
 }
 
 fn swap_scan_spinner(started_at: Instant) -> char {
@@ -560,7 +465,6 @@ mod tests {
 
         App {
             interval: Duration::from_secs(1),
-            refresh_tick: 1,
             snapshot: Snapshot {
                 memory_rows: vec![("Status".to_string(), "Low pressure".to_string())],
                 recommendation_rows: vec!["No urgent action".to_string()],
@@ -568,7 +472,6 @@ mod tests {
                     process: ProcessRecord {
                         pid: 0,
                         name: "Processes".to_string(),
-                        memory_kb: 10 * rows as u64,
                         parent_pid: None,
                         rss_kb: 10 * rows as u64,
                         user: Some("marian".to_string()),
@@ -578,7 +481,6 @@ mod tests {
                             process: ProcessRecord {
                                 pid: index as u32 + 1,
                                 name: format!("App{index}"),
-                                memory_kb: 10,
                                 parent_pid: Some(0),
                                 rss_kb: 10,
                                 user: Some("marian".to_string()),
@@ -625,10 +527,8 @@ mod tests {
             purge_status: "Press p to run purge".to_string(),
             swap_snapshot: SwapSnapshot::default(),
             last_swap_refresh: None,
-            swap_scan_started_at: None,
-            swap_scan_receiver: None,
-            snapshot_refresh_started_at: None,
-            snapshot_refresh_receiver: None,
+            swap_scan: None,
+            snapshot_refresh: None,
         }
     }
 
@@ -706,7 +606,10 @@ mod tests {
     #[test]
     fn swap_status_reports_loading_during_scan() {
         let mut app = app_with_rows(1);
-        app.swap_scan_started_at = Some(Instant::now());
+        app.swap_scan = Some(Job {
+            started_at: Instant::now(),
+            receiver: mpsc::channel().1,
+        });
 
         assert!(app.swap_status().contains("Scanning swap usage"));
         assert!(app.swap_status().contains("running footprint"));
@@ -715,17 +618,47 @@ mod tests {
     #[test]
     fn scan_loading_shortens_poll_timeout() {
         let mut app = app_with_rows(1);
-        app.swap_scan_started_at = Some(Instant::now());
+        app.swap_scan = Some(Job {
+            started_at: Instant::now(),
+            receiver: mpsc::channel().1,
+        });
 
         assert!(app.next_timeout() <= SWAP_SCAN_POLL_INTERVAL);
     }
 
     #[test]
+    fn slow_refresh_does_not_busy_poll() {
+        let mut app = app_with_rows(1);
+        app.last_refresh -= app.interval;
+        app.snapshot_refresh = Some(Job {
+            started_at: Instant::now(),
+            receiver: mpsc::channel().1,
+        });
+        assert_eq!(app.next_timeout(), SNAPSHOT_REFRESH_POLL_INTERVAL);
+    }
+
+    #[test]
     fn snapshot_refresh_shortens_poll_timeout() {
         let mut app = app_with_rows(1);
-        app.snapshot_refresh_started_at = Some(Instant::now());
+        app.snapshot_refresh = Some(Job {
+            started_at: Instant::now(),
+            receiver: mpsc::channel().1,
+        });
 
         assert!(app.next_timeout() <= SNAPSHOT_REFRESH_POLL_INTERVAL);
+    }
+
+    #[test]
+    fn refresh_preserves_expanded_subtrees_and_forgets_missing_pids() {
+        let mut app = app_with_rows(2);
+        let mut next = app.snapshot.clone();
+        let root = &mut next.process_groups[0];
+        let child = root.children.pop().unwrap();
+        root.children[0].children.push(child);
+        app.expanded_groups = HashSet::from([0, 1, 99]);
+        app.apply_snapshot(next);
+        assert_eq!(app.expanded_groups, HashSet::from([0, 1]));
+        assert_eq!(app.process_rows.len(), 3);
     }
 
     #[test]
@@ -736,8 +669,10 @@ mod tests {
         next_snapshot.updated_at = "12:00:01".to_string();
         let (sender, receiver) = mpsc::channel();
         sender.send(next_snapshot).unwrap();
-        app.snapshot_refresh_receiver = Some(receiver);
-        app.snapshot_refresh_started_at = Some(Instant::now());
+        app.snapshot_refresh = Some(Job {
+            started_at: Instant::now(),
+            receiver,
+        });
 
         app.receive_snapshot_refresh_result();
 

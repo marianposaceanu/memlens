@@ -1,8 +1,8 @@
-# memory_report
+# Memlens `=^.^=`
 
-`memory_report` is a small Rust TUI for macOS memory diagnostics.
+Memlens is a Rust terminal monitor for macOS. Track memory pressure, inspect a process and its children, and see which processes have swapped or compressed dirty memory.
 
-It refreshes every second by default and has four tabs:
+It refreshes every second by default and has five tabs:
 
 - `Main`: general memory stats, generic recommendations, and live graphs for pressure, used, compressed, wired, and purgeable memory
 - `Processes`: normal OS parent-child process tree
@@ -54,7 +54,16 @@ The `Purge` tab runs the macOS `purge` command when you press `p`.
 
 The graph continues refreshing so you can see whether reclaimable, purgeable, used, or pressure-free values actually changed. The command may fail if `purge` is unavailable or blocked by the current environment.
 
-## Run
+## Install and run
+
+From the repository root on macOS, install the command with Cargo.
+
+```sh
+cargo install --locked --path .
+memlens
+```
+
+To run from source during development:
 
 ```sh
 cargo run -- --interval 1
@@ -81,7 +90,7 @@ This repo is meant to stay readable for a Ruby developer learning Rust:
 - `Vec<T>` instead of a heterogeneous array
 - compile-time checks for field names, method signatures, and ownership
 
-The code comments call out those shapes where they matter.
+The data collectors live in `src/data/`. The app handles input and refreshes in `src/app.rs`, and `src/ui.rs` draws the terminal interface.
 
 ## Development
 

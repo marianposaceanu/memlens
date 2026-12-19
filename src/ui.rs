@@ -35,12 +35,20 @@ pub fn render(frame: &mut Frame, app: &App) {
 }
 
 fn render_tabs(frame: &mut Frame, area: Rect, app: &App) {
+    frame.render_widget(
+        Paragraph::new(tab_line(app.active_section(), area.width))
+            .style(Style::default().bg(Color::DarkGray)),
+        area,
+    );
+}
+
+fn tab_line(active: AppSection, width: u16) -> Line<'static> {
     let sections = [
-        (" Main ", app.active_section() == AppSection::Main),
-        (" Processes ", app.active_section() == AppSection::Processes),
-        (" Swap ", app.active_section() == AppSection::Swap),
-        (" Purge ", app.active_section() == AppSection::Purge),
-        (" Details ", app.active_section() == AppSection::Details),
+        (" Main ", active == AppSection::Main),
+        (" Processes ", active == AppSection::Processes),
+        (" Swap ", active == AppSection::Swap),
+        (" Purge ", active == AppSection::Purge),
+        (" Details ", active == AppSection::Details),
     ];
 
     let mut spans = Vec::new();
@@ -57,13 +65,17 @@ fn render_tabs(frame: &mut Frame, area: Rect, app: &App) {
         } else {
             Style::default().fg(Color::White)
         };
-        spans.push(Span::styled(label.to_string(), style));
+        spans.push(Span::styled(*label, style));
     }
 
-    frame.render_widget(
-        Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::DarkGray)),
-        area,
-    );
+    let mut line = Line::from(spans);
+    if line.width() + crate::TITLE.len() + 2 <= usize::from(width) {
+        line.push_span(Span::styled(
+            format!("  {}", crate::TITLE),
+            Style::default().fg(Color::Cyan).bold(),
+        ));
+    }
+    line
 }
 
 fn render_main(frame: &mut Frame, area: Rect, app: &App) {
@@ -725,6 +737,15 @@ fn fit_line(text: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_only_appears_when_all_tabs_fit() {
+        let wide = tab_line(AppSection::Main, 80).to_string();
+        let narrow = tab_line(AppSection::Main, 48).to_string();
+        assert!(wide.ends_with("Memlens =^.^="));
+        assert!(narrow.contains("Details"));
+        assert!(!narrow.contains("Memlens"));
+    }
 
     #[test]
     fn graph_title_includes_latest_number() {

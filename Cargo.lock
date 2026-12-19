@@ -754,7 +754,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "memory_report"
+name = "memlens"
 version = "0.1.0"
 dependencies = [
  "anyhow",

@@ -1,5 +1,6 @@
 [package]
-name = "memory_report"
+name = "memlens"
+description = "A terminal monitor for macOS memory pressure, processes and swap"
 version = "0.1.0"
 edition = "2021"
 
